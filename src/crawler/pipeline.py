@@ -32,6 +32,7 @@ from . import detail as dt
 from . import images as imgs
 from . import llm as llms
 from . import notify
+from .catalog import Catalog
 from .enums import ARTIST_COMPOSITIONS, ARTIST_GENDERS
 from .keys import HANGUL, LATIN, content_hash, norm
 from .llm import LlmSkip
@@ -99,6 +100,8 @@ class Pipeline:
         self.llm = llm
         self.studio = studio
         self.searcher = searcher          # 웹 검색 (sources/websearch.WebSearch) - Gemini, Tavily 키가 있을 때
+        self.catalog = Catalog(http, settings.catalog_url)   # Catalog 에 있는 팀의 지금 값 (추가분만 보내기)
+        self._links: dict[str, dict[str, int]] | None = None  # ARTIST, ALBUM -> {키: Catalog id} (artist_link, album_link site=catalog)
         self.stats: Counter = Counter()
         self._loaded: set[str] = set()   # 이번 실행에서 본 MusicBrainz id
         self._indistreet: list[dict] = []
@@ -128,7 +131,24 @@ class Pipeline:
         self.stats["reviewed_rejected"] = sum(1 for v in self.reviewed.values() if v == "REJECTED")
 
     def _rejected(self, type_: str, key: str | None) -> bool:
-        return self.reviewed.get((type_, key)) == "REJECTED"
+        """관리자가 거절한 후보. Catalog 에 있는 아티스트는 거절(추가분 거절)이어도 계속 찾음 - 신보, 공연"""
+        return self.reviewed.get((type_, key)) == "REJECTED" and not (type_ == "ARTIST" and self._in_catalog(type_, key))
+
+    def _approved(self, type_: str, key: str | None) -> bool:
+        """Studio 후보가 승인됨 (Catalog id 가 있는 후보) - 추가분(새 굿즈, 피지컬)을 보낼 수 있음"""
+        return self.reviewed.get((type_, key)) == "APPROVED"
+
+    def _in_catalog(self, type_: str, key: str | None) -> bool:
+        """Catalog 에 같은 키로 들어간 아티스트, 앨범 (연결 site=catalog, 또는 Studio 승인) - 전체를 다시 보내지 않음"""
+        return key in self._catalog_links().get(type_, {}) or self._approved(type_, key)
+
+    def _catalog_links(self) -> dict[str, dict[str, int]]:
+        """키 -> Catalog id - 관리자가 넣은 연결 (artist_link, album_link site=catalog, Catalog 의 external_id 가 이 키). 실행마다 한 번 읽음"""
+        if self._links is None:
+            with self.sessions() as s:
+                self._links = {type_: {k: int(v) for k, v in s.execute(select(t.key, t.site_id).where(t.site == "catalog")).all()}
+                               for type_, t in (("ARTIST", dbm.ArtistLink), ("ALBUM", dbm.AlbumLink))}
+        return self._links
 
     # 공연
 
@@ -581,6 +601,9 @@ class Pipeline:
         if skip and mb["mbid"] in self.settings.include_ids:   # 사용자가 넣기로 한 팀 (seeds/include.txt, QWER) - 판단과 상관없이 다룸
             self.stats["artist_included"] += 1
             skip = None
+        if skip and self._in_catalog("ARTIST", key):   # Catalog 에 있는 팀 - 판단으로 빼지 않음 (신보, 굿즈, 피지컬을 계속 찾음)
+            self.stats["artist_approved_kept"] += 1
+            skip = None
         if skip:
             self.stats[f"artist_skipped_{skip.lower()}"] += 1
         else:
@@ -609,7 +632,8 @@ class Pipeline:
             # indig 가 다루지 않는 아티스트(대중, 힙합)는 SKIPPED - 보내지 않고 앨범도 만들지 않음 (공연은 send 에서 라인업으로 한 번 더)
             self._upsert(s, "ARTIST", key, artist, identity if judged else "not-judged",
                          origin=f"https://musicbrainz.org/artist/{mb['mbid']}",
-                         status="SKIPPED" if skip else "READY" if judged or genres else "HOLD", note=skip)
+                         status="SKIPPED" if skip else "READY" if judged or genres or self._in_catalog("ARTIST", key) else "HOLD",
+                         note=skip)
             if skip:
                 s.commit()
                 return
@@ -1036,12 +1060,135 @@ class Pipeline:
             with self.sessions() as s:
                 items = s.scalars(select(dbm.Item).where(dbm.Item.type == type_, dbm.Item.status == "READY")
                                   .order_by(dbm.Item.id)).all()
-                if type_ == "ALBUM":   # 아티스트가 Studio 에 들어간 앨범만
+                if type_ == "ALBUM":   # 아티스트가 Studio 에 들어간 앨범만 (보냈거나 Catalog 에 있는 팀)
                     sent = set(s.scalars(select(dbm.Item.key).where(dbm.Item.type == "ARTIST", dbm.Item.status == "SENT")))
-                    items = [i for i in items if json.loads(i.payload_json)["artist_ref"]["external_id"] in sent]
+                    items = [i for i in items if (ref := json.loads(i.payload_json)["artist_ref"]["external_id"]) in sent
+                             or self._in_catalog("ARTIST", ref)]
+            if type_ != "CONCERT":   # Catalog 에 있는 아티스트, 앨범은 전체를 다시 보내지 않음 - 승인된 후보만 새 굿즈, 피지컬
+                known = [i for i in items if self._in_catalog(type_, i.key)]
+                self._send_additions(type_, path, limit, [i for i in known if self._approved(type_, i.key)])
+                self.stats[f"send_{type_.lower()}_in_catalog_wait"] += sum(1 for i in known if not self._approved(type_, i.key))
+                items = [i for i in items if not self._in_catalog(type_, i.key)]
+            if type_ == "ALBUM":
+                items = self._drop_in_catalog(items)
             for i in range(0, len(items), limit):
                 self._post(type_, path, items[i:i + limit])
         self._resend_marks()
+
+    def _send_additions(self, type_: str, path: str, limit: int, items: list):
+        """관리자가 승인한 아티스트, 앨범 - Catalog 에 없는 굿즈(아티스트), 피지컬(앨범)만 Catalog 의 지금 값에 붙여 보냄.
+        Studio 가 Catalog 로 보낼 때 이름, 장르, 레이블 같은 값이 지금 값 그대로라 관리자, 사용자가 고친 값은 바뀌지 않습니다.
+        붙일 것이 없으면 보내지 않고 보낸 것으로 표시 (내용이 바뀌면 다시 READY). Catalog id 를 모르거나 못 읽으면 READY 그대로 -> 다음 실행에."""
+        name = type_.lower()
+        todo, done = [], []
+        for item in items:
+            try:
+                body = self._additions(type_, json.loads(item.payload_json))
+            except Exception as e:  # Catalog 공개 API 를 못 읽음 - 이 항목만 다음 실행에
+                self._fail("catalog_read", item.key, e)
+                continue
+            if body is None:
+                self.stats[f"send_{name}_approved_no_catalog"] += 1
+            elif not body:
+                done.append(item)
+            else:
+                todo.append((item, body))
+        self._mark(done, "SENT", results={i.key: "APPROVED" for i in done}, hashes={i.id: i.source_hash for i in done})
+        self.stats[f"send_{name}_approved_nothing_new"] += len(done)
+        self.stats[f"send_{name}_approved_additions"] += len(todo)
+        for i in range(0, len(todo), limit):
+            chunk = todo[i:i + limit]
+            self._post(type_, path, [it for it, _ in chunk], payloads=[b for _, b in chunk])
+
+    def _drop_in_catalog(self, items: list) -> list:
+        """Catalog 에 있는 팀의 새 앨범 중 같은 제목이 Catalog 에 이미 있으면 보내지 않음 - 수집 키가 다른 같은 앨범 (중복 후보 막기).
+        팀의 Catalog id 를 아직 모르면 보내지 않고 READY 그대로 (다음 실행에). Catalog 에 없는 팀의 앨범은 그대로 보냄."""
+        keep, known = [], []
+        for item in items:
+            artist_key = json.loads(item.payload_json)["artist_ref"]["external_id"]
+            if not self._in_catalog("ARTIST", artist_key):
+                keep.append(item)
+                continue
+            try:
+                current = self._catalog_artist(artist_key)
+            except Exception as e:
+                self._fail("catalog_read", item.key, e)
+                continue
+            if current is None:
+                self.stats["send_album_wait_catalog"] += 1
+                continue
+            titles = {norm(a["title"]) for a in current.get("albums") or []}
+            (known if norm(json.loads(item.payload_json)["title"]) in titles else keep).append(item)
+        self._mark(known, "SENT", results={i.key: "IN_CATALOG" for i in known}, hashes={i.id: i.source_hash for i in known})
+        self.stats["send_album_in_catalog"] += len(known)
+        return keep
+
+    def _catalog_artist(self, artist_key: str) -> dict | None:
+        """Catalog 에 있는 팀의 지금 값 (앨범, 피지컬, 굿즈 포함) - Catalog id 를 모르면 None"""
+        artist_id = self._catalog_id(artist_key)
+        return None if artist_id is None else self.catalog.artist(artist_id)
+
+    def _catalog_id(self, artist_key: str) -> int | None:
+        """아티스트 키 -> Catalog id. 연결이 없고 Studio 승인으로 들어간 팀이면 Catalog 이름 검색에서 이름이 같은 팀이 하나뿐일 때 연결해 둠.
+        같은 이름이 둘 이상이거나 그 id 가 다른 키에 이어져 있으면 None - 관리자가 연결을 넣을 때까지."""
+        ids = self._catalog_links()["ARTIST"]
+        if artist_key in ids or not self._approved("ARTIST", artist_key):
+            return ids.get(artist_key)
+        with self.sessions() as s:
+            item = self._item(s, "ARTIST", artist_key)
+            name = json.loads(item.payload_json).get("name") if item is not None else None
+        same = [a for a in (self.catalog.search_artists(name) if name else []) if norm(a["name"]) == norm(name)]
+        if len(same) != 1 or same[0]["id"] in ids.values():
+            self.stats["catalog_link_not_found"] += 1
+            return None
+        self._link(dbm.ArtistLink, "ARTIST", same[0]["id"], artist_key)
+        self.stats["catalog_linked_by_name"] += 1
+        return same[0]["id"]
+
+    def _link(self, table, type_: str, catalog_id: int, key: str):
+        """Catalog 연결을 남김 (site=catalog) - Studio 후보가 다시 승인 대기여도 Catalog 에 있는 것으로 봄"""
+        with self.sessions() as s:
+            s.add(table(site="catalog", site_id=str(catalog_id), key=key))
+            s.commit()
+        self._catalog_links()[type_][key] = catalog_id
+
+    def _additions(self, type_: str, payload: dict) -> dict | None:
+        """승인한 항목의 추가분 - None: Catalog 에서 찾지 못함, {}: 붙일 것 없음, 그 밖: 보낼 항목.
+        굿즈는 이름, 피지컬은 (형태, 이름)이 Catalog 에 이미 있으면 뺌 (수집 키가 다른 시연 상품도 같은 것으로 봄)."""
+        current = self._catalog_artist(payload["external_id"] if type_ == "ARTIST" else payload["artist_ref"]["external_id"])
+        if current is None:
+            return None
+        if type_ == "ARTIST":
+            have = {norm(g["name"]) for g in current.get("goods") or []}
+            new = [g for g in payload.get("goods") or [] if norm(g["name"]) not in have]
+            if not new:
+                return {}
+            body = {"source": "crawler", "external_id": payload["external_id"], "name": current["name"], "genres": current["genres"],
+                    "label": current.get("label"), "debut_year": current.get("debutYear"),
+                    "profile_url": None, "gender": None, "composition": None,   # null = Catalog 가 지금 값 그대로
+                    "goods": new}
+            refs, note = {f"goods:{g['external_id']}" for g in new}, "Catalog 에 있는 팀 - 새 굿즈만 (아티스트 값은 Catalog 지금 값 그대로)"
+        else:
+            albums = current.get("albums") or []
+            linked = self._catalog_links()["ALBUM"].get(payload["external_id"])
+            same = [a for a in albums if (a["id"] == linked if linked else norm(a["title"]) == norm(payload["title"]))]
+            album = next((a for a in same if a["type"] == payload["type"]), same[0] if len(same) == 1 else None)
+            if album is None:
+                return None
+            if linked is None:   # Studio 승인으로 들어간 앨범 - 같은 키로 Catalog 에 있음
+                self._link(dbm.AlbumLink, "ALBUM", album["id"], payload["external_id"])
+            have = {(p["format"], norm(p["name"])) for p in current.get("physicalAlbums") or [] if p["albumId"] == album["id"]}
+            new = [p for p in payload.get("physical_albums") or [] if (p["format"], norm(p["name"])) not in have]
+            if not new:
+                return {}
+            body = {"source": "crawler", "external_id": payload["external_id"], "artist_ref": payload["artist_ref"],
+                    "title": album["title"], "type": album["type"], "genres": album["genres"], "released_at": album.get("releasedAt"),
+                    "thumbnail_url": None, "tracks": None,   # null = Catalog 가 지금 표지, 트랙 그대로
+                    "physical_albums": new}
+            refs, note = {f"physical:{p['external_id']}" for p in new}, "Catalog 에 있는 앨범 - 새 피지컬만 (앨범 값은 Catalog 지금 값 그대로)"
+        body["evidence"] = [e for e in payload.get("evidence") or [] if e.get("for") in refs] + [{"for": "check", "note": note}]
+        body["source_hash"] = content_hash(body)
+        return body
 
     def _resend_marks(self):
         """이미 보낸 후보의 확인 표시가 바뀌면 다시 보냄 - 판단이 끝남, 크롤러가 뺌(SKIPPED), 보류(HOLD).
@@ -1052,6 +1199,8 @@ class Pipeline:
                 rows = s.scalars(select(dbm.Item).where(
                     dbm.Item.type == type_, dbm.Item.status.in_(("SENT", "SKIPPED", "HOLD")), dbm.Item.sent_hash.is_not(None),
                     or_(dbm.Item.studio_result.is_(None), dbm.Item.studio_result != "REVIEWED")).order_by(dbm.Item.id)).all()
+            # Catalog 에 있는 아티스트, 앨범은 추가분만 (_send_additions), 같은 제목이 Catalog 에 있어 보내지 않은 앨범도 그대로
+            rows = [r for r in rows if not self._in_catalog(type_, r.key) and r.studio_result != "IN_CATALOG"]
             todo = [r for r in rows if self._marked(r)["source_hash"] != r.sent_hash]   # 표시, 라인업 연결이 바뀐 것만
             self.stats[f"send_{type_.lower()}_marks"] += len(todo)
             for i in range(0, len(todo), limit):
@@ -1122,16 +1271,19 @@ class Pipeline:
                 self.stats["concert_skipped_lineup"] += 1
             s.commit()
 
-    def _post(self, type_: str, path: str, items: list, keep_status: bool = False):
-        """한 묶음 전송. 400 이면 반으로 나눠 다시 - 잘못된 한 건만 FAILED 로 남깁니다 (표시만 다시 보낸 것은 상태를 바꾸지 않음)."""
-        payloads = [self._marked(i) for i in items]
+    def _post(self, type_: str, path: str, items: list, keep_status: bool = False, payloads: list | None = None):
+        """한 묶음 전송. 400 이면 반으로 나눠 다시 - 잘못된 한 건만 FAILED 로 남깁니다 (표시만 다시 보낸 것은 상태를 바꾸지 않음).
+
+        :param payloads: 보낼 값 (없으면 저장한 값에 확인 표시를 붙임 - _marked, 추가분은 _send_additions 가 만든 값)
+        """
+        payloads = payloads or [self._marked(i) for i in items]
         try:
             result = self.studio.post(path, {"items": payloads})
         except StudioRejected as e:
             if e.status == 400 and len(items) > 1:
                 mid = len(items) // 2
-                self._post(type_, path, items[:mid], keep_status)
-                self._post(type_, path, items[mid:], keep_status)
+                self._post(type_, path, items[:mid], keep_status, payloads[:mid])
+                self._post(type_, path, items[mid:], keep_status, payloads[mid:])
                 return
             if e.status != 400:
                 raise                                  # 401, 5xx - 실행을 멈추고 다음 실행에 다시
