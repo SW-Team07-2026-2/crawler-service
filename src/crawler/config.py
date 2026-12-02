@@ -32,6 +32,7 @@ class Settings:
     concert_days: int               # 오늘부터 며칠 뒤 공연까지 볼지
     slack_webhook_url: str | None = None   # 실행이 끝나면 알림 (notify.py), 없으면 보내지 않음
     include_ids: frozenset[str] = frozenset()   # 판단과 상관없이 다루는 아티스트 MusicBrainz id (seeds/include.txt, QWER)
+    catalog_url: str = "https://api.indig.co.kr"   # Catalog 공개 API - 승인한 팀의 지금 값, 상품 목록 (추가분만 보내기)
 
 
 def load() -> Settings:
@@ -51,4 +52,5 @@ def load() -> Settings:
         concert_days=int(os.environ.get("CONCERT_DAYS", "90")),
         slack_webhook_url=_secret("slack-webhook-url"),
         include_ids=_ids(Path(os.environ.get("INCLUDE_FILE", "seeds/include.txt"))),
+        catalog_url=os.environ.get("CATALOG_PUBLIC_URL", "https://api.indig.co.kr").rstrip("/"),
     )
